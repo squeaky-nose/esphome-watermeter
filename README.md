@@ -4,6 +4,10 @@ Counts pulses from a reed switch on a water meter and reports the total to Home 
 over WiFi. The board deep-sleeps between pulses and only turns WiFi on to report, so it can
 run from a small LiPo topped up by a solar panel.
 
+I use it on the water meter issued by **Sydney Water**, where the reed switch picks up
+one pulse every **0.5 L** (`liters_per_pulse: "0.5"`). For other meters, check the meter's
+face or datasheet for the litres per pulse and set it to match.
+
 - `water-meter.yaml` — the ESPHome config (deploy with ESPHome Device Builder).
 - `secrets.example.yaml` — the secrets it needs; copy to `secrets.yaml` (git-ignored).
 - `board/` — board layout and renders.

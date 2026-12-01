@@ -436,6 +436,9 @@ script:
             - lambda: |-
                 ESP_LOGI("meter", "Stay-awake helper: %s", !id(ha_stay_awake).has_state() ? "unknown"
                          : (id(ha_stay_awake).state ? "on" : "off"));
+                // Liveness: when this report reached Home Assistant.
+                ESPTime t = id(ha_time).utcnow();
+                if (t.is_valid()) id(last_checkin).publish_state(t.strftime("%Y-%m-%dT%H:%M:%SZ"));
             - if:
                 condition:
                   lambda: "return id(cold_boot);"
@@ -597,6 +600,9 @@ interval:
           if (gpio_get_level(GPIO_NUM_2) == 0 || id(remote_mode)) {
             id(battery_voltage).update();
             id(chip_temperature).update();
+            ESPTime t = id(ha_time).utcnow();
+            if (t.is_valid() && api::global_api_server->is_connected())
+              id(last_checkin).publish_state(t.strftime("%Y-%m-%dT%H:%M:%SZ"));
           }
   # Countdown shown in Home Assistant while in remote stay-awake mode.
   # "Sleeps At" time for Home Assistant, sent once per stay-awake session (as soon as
@@ -900,6 +906,13 @@ text_sensor:
     device_id: activity_device
     entity_category: diagnostic
     icon: mdi:format-list-bulleted
+    update_interval: never
+  # When the board last reached Home Assistant (shown as "N minutes ago").
+  - platform: template
+    id: last_checkin
+    name: "Last Check-in"
+    icon: mdi:clock-check-outline
+    device_class: timestamp
     update_interval: never
   - platform: template
     id: last_boot
