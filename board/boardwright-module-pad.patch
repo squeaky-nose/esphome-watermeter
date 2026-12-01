@@ -1,0 +1,184 @@
+diff --git a/src/boardwright/engine.py b/src/boardwright/engine.py
+index cd46bb5..8eda214 100644
+--- a/src/boardwright/engine.py
++++ b/src/boardwright/engine.py
+@@ -89,6 +89,7 @@ class Comp:
+         # optional per-component body length (holes along the lead axis); falls
+         # back to the kind's footprint.body_holes in keepout_holes() when unset.
+         self.body_holes = d.get("body_holes")
++        self.extra = d                                   # raw spec, for kind-specific keys
+ 
+     def hole(self, pin):
+         return self.pins[pin]
+@@ -661,10 +662,25 @@ class Board:
+                   f'fill="#e066ff">{ref}⧩</text>')
+ 
+         # column/row guides (numbers stay upright; row number tracks its hole)
+-        for c in range(0, COLS, 2):
+-            txt(hx(c), OY - 6, str(c), "#cfe0d4", 8.5, weight="400", halo_w=1.4)
+-        for r in range(0, ROWS, 2):
+-            txt(OX - 8, hy(r) + 3, str(r), "#cfe0d4", 8.5, anchor="end", weight="400", halo_w=1.4)
++        # "axis": {"cols": "letters"|"numbers", "rows": ..., "base": 0|1,
++        # "reverse": ["rows"|"cols"]} matches the silkscreen of the physical
++        # board; letter axes label every hole. Only labels change, not coords.
++        ax = self.spec.get("axis", {})
++        base = ax.get("base", 0)
++        rev = ax.get("reverse", [])
++        def lab(i, mode):
++            if mode == "letters":
++                out = ""; i += 1
++                while i:
++                    i, m = divmod(i - 1, 26); out = chr(65 + m) + out
++                return out
++            return str(i + base)
++        cstep = 1 if ax.get("cols") == "letters" or base else 2
++        rstep = 1 if ax.get("rows") == "letters" or base else 2
++        for c in range(0, COLS, cstep):
++            txt(hx(c), OY - 6, lab(COLS - 1 - c if "cols" in rev else c, ax.get("cols", "numbers")), "#cfe0d4", 8.5, weight="400", halo_w=1.4)
++        for r in range(0, ROWS, rstep):
++            txt(OX - 8, hy(r) + 3, lab(ROWS - 1 - r if "rows" in rev else r, ax.get("rows", "numbers")), "#cfe0d4", 8.5, anchor="end", weight="400", halo_w=1.4)
+ 
+         # ---- wires : solid on the solder side, faint "intent" ghost on the front
+         wire_op = 0.22 if front else 0.97
+@@ -821,6 +837,43 @@ class Board:
+                     s(f'<rect x="{x-9:.1f}" y="{my-9:.1f}" width="18" height="5.5" rx="1.5" fill="#e6a23c" stroke="#a06a1a"/>')
+                     s(f'<rect x="{x-9:.1f}" y="{my+3.5:.1f}" width="18" height="5.5" rx="1.5" fill="#e6a23c" stroke="#a06a1a"/>')
+                     txt(x+13, my+3, c.label, "#ffd98a", 8.5, anchor="start", weight="700", top=True)
++            elif c.kind == "module":
++                # Plug-in module (e.g. a XIAO on headers): a board-on-board body
++                # spanning the pin bounding box; pins labelled from lead_labels.
++                hs = {p: c.hole(p) for p in c.pins}
++                xs = [hx(h[0]) for h in hs.values()]; ys = [hy(h[1]) for h in hs.values()]
++                x0, x1, y0, y1 = min(xs) - 12, max(xs) + 12, min(ys) - 12, max(ys) + 12
++                s(f'<rect x="{x0:.1f}" y="{y0:.1f}" width="{x1-x0:.1f}" height="{y1-y0:.1f}" rx="5" '
++                  f'fill="#1e3a2f" fill-opacity="0.88" stroke="#0b1f17" stroke-width="1.6"/>')
++                usb = c.extra.get("usb")
++                if usb:
++                    cy, cx = (y0 + y1) / 2, (x0 + x1) / 2
++                    if usb in ("left", "right"):
++                        ux = x0 - 8 if usb == "left" else x1 - 10
++                        s(f'<rect x="{ux:.1f}" y="{cy-16:.1f}" width="18" height="32" rx="3" fill="#cfd8dc" stroke="#546e7a"/>')
++                    else:
++                        uy = y0 - 8 if usb == "top" else y1 - 10
++                        s(f'<rect x="{cx-16:.1f}" y="{uy:.1f}" width="32" height="18" rx="3" fill="#cfd8dc" stroke="#546e7a"/>')
++                ll = c.lead_labels or {}
++                ymid = (min(ys) + max(ys)) / 2
++                for p, h in hs.items():
++                    px, py = hx(h[0]), hy(h[1])
++                    net = self.PIN_OWNER.get(h, "")
++                    wired = net and not net.startswith("NC")
++                    ring = self.net_color(net) if wired else "#7a5c12"
++                    s(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.2" fill="#d4af37" stroke="{ring}" stroke-width="{2.4 if wired else 1.2}"/>')
++                    ty = py + 15 if py < ymid else py - 9
++                    txt(px, ty, ll.get(p, p), "#ffffff" if wired else "#8fa89c", 7.5,
++                        weight="800" if wired else "600", halo=False)
++                txt((x0 + x1) / 2, ymid + 4, c.label, "#e8f5e9", 11, weight="800", halo=False)
++            elif c.kind == "pad":
++                # Flying-wire landing hole: a wire from somewhere off the grid
++                # (e.g. a pad on the back of a module) is soldered in here.
++                h = c.hole(next(iter(c.pins)))
++                px, py = hx(h[0]), hy(h[1])
++                s(f'<rect x="{px-7:.1f}" y="{py-7:.1f}" width="14" height="14" rx="2" fill="none" '
++                  f'stroke="#ff9800" stroke-width="2.2" stroke-dasharray="3 2"/>')
++                txt(px, py - 12, c.label, "#ffb74d", 8.5, weight="700", top=True)
+             elif c.kind == "term":
+                 a = c.hole("+"); b = c.hole("-")
+                 x1, x2, y = hx(a[0]), hx(b[0]), hy(a[1])
+diff --git a/src/boardwright/perfboard_components.json b/src/boardwright/perfboard_components.json
+index bbb4e62..d8924c1 100644
+--- a/src/boardwright/perfboard_components.json
++++ b/src/boardwright/perfboard_components.json
+@@ -3,19 +3,19 @@
+   "mosfet": {
+     "title": "N-channel MOSFET",
+     "subtitle": "voltage-controlled switch",
+-    "body": "A transistor used as an electronic switch. As a <b>low-side</b> switch it connects the load's return to ground when its gate is driven high.<ul><li><b>G</b> gate \u2014 control input</li><li><b>D</b> drain \u2014 to the load</li><li><b>S</b> source \u2014 to ground (low-side)</li></ul>\"Logic-level\" parts turn fully on from 3.3\u20135 V logic.",
++    "body": "A transistor used as an electronic switch. As a <b>low-side</b> switch it connects the load's return to ground when its gate is driven high.<ul><li><b>G</b> gate — control input</li><li><b>D</b> drain — to the load</li><li><b>S</b> source — to ground (low-side)</li></ul>\"Logic-level\" parts turn fully on from 3.3–5 V logic.",
+     "keepout": [
+       0,
+       0,
+       0,
+       1
+     ],
+-    "keepout_note": "TO-220 lying flat: the three legs (G,D,S) sit in one row and the plastic/tab body hangs ONE row below them \u2014 a 3-wide x 2-tall footprint. The keepout is the 4-tuple [left,right,up,down]; [0,0,0,1] reserves the row directly below the legs: nothing may be PLACED there (rules 6/6b). Bare leads and back-side wires are not bodies and may still pass under it."
++    "keepout_note": "TO-220 lying flat: the three legs (G,D,S) sit in one row and the plastic/tab body hangs ONE row below them — a 3-wide x 2-tall footprint. The keepout is the 4-tuple [left,right,up,down]; [0,0,0,1] reserves the row directly below the legs: nothing may be PLACED there (rules 6/6b). Bare leads and back-side wires are not bodies and may still pass under it."
+   },
+   "diode": {
+     "title": "Diode",
+     "subtitle": "one-way gate for current",
+-    "body": "Passes current one way (anode \u2192 cathode) and blocks the other. The <b>band marks the cathode (K)</b>.",
++    "body": "Passes current one way (anode → cathode) and blocks the other. The <b>band marks the cathode (K)</b>.",
+     "keepout": [
+       0,
+       0
+@@ -25,7 +25,7 @@
+   "diode.flyback": {
+     "title": "Flyback diode",
+     "subtitle": "freewheeling / kick-back catch",
+-    "body": "Placed across an inductive load (coil, motor, relay). When the load switches off, the collapsing magnetic field drives a current spike; this diode gives it a safe path instead of letting it punch through the switch.<br><b>Band (cathode) \u2192 the positive rail.</b>"
++    "body": "Placed across an inductive load (coil, motor, relay). When the load switches off, the collapsing magnetic field drives a current spike; this diode gives it a safe path instead of letting it punch through the switch.<br><b>Band (cathode) → the positive rail.</b>"
+   },
+   "diode.tvs": {
+     "title": "TVS diode (transient suppressor)",
+@@ -80,7 +80,7 @@
+   "cap.electro": {
+     "title": "Electrolytic capacitor",
+     "subtitle": "bulk energy reservoir",
+-    "body": "A large-value capacitor that stores charge to steady a rail under sudden load \u2014 it supplies the surge so the voltage doesn't sag.<br><b>Polarised:</b> the marked stripe is the negative lead."
++    "body": "A large-value capacitor that stores charge to steady a rail under sudden load — it supplies the surge so the voltage doesn't sag.<br><b>Polarised:</b> the marked stripe is the negative lead."
+   },
+   "cap.ceramic": {
+     "title": "Ceramic capacitor",
+@@ -90,7 +90,7 @@
+   "ecap": {
+     "title": "Electrolytic capacitor",
+     "subtitle": "bulk energy reservoir",
+-    "body": "A large-value capacitor that stores charge to steady a rail under sudden load \u2014 it supplies the surge so the voltage doesn't sag.<br><b>Polarised:</b> the marked stripe is the negative lead.",
++    "body": "A large-value capacitor that stores charge to steady a rail under sudden load — it supplies the surge so the voltage doesn't sag.<br><b>Polarised:</b> the marked stripe is the negative lead.",
+     "keepout": [
+       0,
+       0
+@@ -110,7 +110,7 @@
+   "term.power": {
+     "title": "Power input terminal",
+     "subtitle": "supply in",
+-    "body": "A screw terminal / connector that brings the supply onto the board. <b>+</b> = positive rail, <b>\u2212</b> = ground/return."
++    "body": "A screw terminal / connector that brings the supply onto the board. <b>+</b> = positive rail, <b>−</b> = ground/return."
+   },
+   "term.load": {
+     "title": "Output terminal",
+@@ -130,7 +130,7 @@
+   "fuse.ptc": {
+     "title": "Resettable PTC fuse",
+     "subtitle": "self-resetting overcurrent protection",
+-    "body": "A polymeric (PTC) fuse in series with a supply. On a sustained over-current it goes high-resistance (\"trips\"), nearly cutting the current, then auto-resets once it cools \u2014 no replacement needed."
++    "body": "A polymeric (PTC) fuse in series with a supply. On a sustained over-current it goes high-resistance (\"trips\"), nearly cutting the current, then auto-resets once it cools — no replacement needed."
+   },
+   "fuse": {
+     "title": "Fuse",
+@@ -141,5 +141,24 @@
+       0
+     ],
+     "keepout_note": "Radial PTC / axial fuse placed 1x3: the two leads sit 2 holes apart and the body covers the single hole between them."
++  },
++  "module": {
++    "title": "Plug-in module",
++    "subtitle": "MCU / breakout board on headers",
++    "body": "A small board (MCU, sensor, breakout) soldered or socketed onto the perfboard by its header pins.",
++    "keepout": [
++      0,
++      0
++    ],
++    "keepout_note": "The module body covers every hole inside its pin bounding box; nothing else may be placed there. Back-side wires may still pass underneath."
++  },
++  "pad": {
++    "title": "Flying-wire pad",
++    "subtitle": "off-grid wire landing",
++    "body": "A hole where a wire from an off-grid point (e.g. a solder pad on the back of a module) is soldered.",
++    "keepout": [
++      0,
++      0
++    ]
+   }
+ }
+\ No newline at end of file

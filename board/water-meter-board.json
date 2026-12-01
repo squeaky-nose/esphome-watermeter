@@ -1,0 +1,475 @@
+{
+  "name": "water-meter",
+  "title": "Water Meter — XIAO ESP32C6 carrier",
+  "subtitle": "Elegoo-style 3×7 cm (24×10 holes) · reed + always-on + LiPo on screw terminals",
+  "cols": 24,
+  "rows": 10,
+  "pitch": 26,
+  "style": {
+    "net_colors": {
+      "GND": "#2b2b2b",
+      "BAT+": "#e23b3b",
+      "A0": "#7b3fe4",
+      "REED": "#1f9d55",
+      "AON": "#e08a00",
+      "NC": "#9e9e9e"
+    },
+    "default_color": "#555",
+    "net_weights": [
+      [
+        "GND",
+        4.0
+      ],
+      [
+        "BAT+",
+        4.0
+      ]
+    ],
+    "default_weight": 2.6
+  },
+  "legend": [
+    [
+      "GND",
+      "#2b2b2b"
+    ],
+    [
+      "BAT+ (LiPo)",
+      "#e23b3b"
+    ],
+    [
+      "A0 battery sense",
+      "#7b3fe4"
+    ],
+    [
+      "D1 reed",
+      "#1f9d55"
+    ],
+    [
+      "D2 always-on",
+      "#e08a00"
+    ]
+  ],
+  "axis": {
+    "cols": "letters",
+    "rows": "numbers",
+    "base": 1,
+    "reverse": [
+      "rows"
+    ]
+  },
+  "components": [
+    {
+      "ref": "U1",
+      "kind": "module",
+      "label": "XIAO ESP32C6",
+      "usb": "left",
+      "pins": {
+        "5V": [
+          0,
+          1
+        ],
+        "GND": [
+          1,
+          1
+        ],
+        "3V3": [
+          2,
+          1
+        ],
+        "D10": [
+          3,
+          1
+        ],
+        "D9": [
+          4,
+          1
+        ],
+        "D8": [
+          5,
+          1
+        ],
+        "D7": [
+          6,
+          1
+        ],
+        "D0": [
+          0,
+          7
+        ],
+        "D1": [
+          1,
+          7
+        ],
+        "D2": [
+          2,
+          7
+        ],
+        "D3": [
+          3,
+          7
+        ],
+        "D4": [
+          4,
+          7
+        ],
+        "D5": [
+          5,
+          7
+        ],
+        "D6": [
+          6,
+          7
+        ]
+      },
+      "lead_labels": {
+        "5V": "5V",
+        "GND": "GND",
+        "3V3": "3V3",
+        "D10": "D10",
+        "D9": "D9",
+        "D8": "D8",
+        "D7": "D7",
+        "D0": "A0",
+        "D1": "D1",
+        "D2": "D2",
+        "D3": "D3",
+        "D4": "D4",
+        "D5": "D5",
+        "D6": "D6"
+      },
+      "title": "Seeed XIAO ESP32C6",
+      "subtitle": "on 2 × 7-pin headers · USB-C to the board edge",
+      "body": "Solder two 7-pin male headers to the XIAO (or use female headers to make it removable). USB-C faces the left edge so it can still be plugged in to charge and flash. Only A0, D1, D2 and GND are wired. BAT+ comes from the pad on the back of the XIAO (see P1)."
+    },
+    {
+      "ref": "P1",
+      "kind": "pad",
+      "label": "to BAT+ pad",
+      "pins": {
+        "1": [
+          8,
+          1
+        ]
+      },
+      "title": "BAT+ flying wire",
+      "subtitle": "to the BAT+ pad under the XIAO",
+      "body": "Solder a short insulated wire from the <b>BAT+</b> pad on the back of the XIAO to this hole <i>before</i> fitting the XIAO onto its headers. BAT− needs no wire: it is the same as the GND pin."
+    },
+    {
+      "ref": "R1",
+      "kind": "res",
+      "label": "1M",
+      "pins": {
+        "1": [
+          10,
+          1
+        ],
+        "2": [
+          10,
+          5
+        ]
+      },
+      "subtitle": "1 MΩ · divider top",
+      "body": "BAT+ → A0. Halves the battery voltage for the ADC."
+    },
+    {
+      "ref": "R2",
+      "kind": "res",
+      "label": "1M",
+      "pins": {
+        "1": [
+          12,
+          2
+        ],
+        "2": [
+          12,
+          6
+        ]
+      },
+      "subtitle": "1 MΩ · divider bottom",
+      "body": "A0 → GND."
+    },
+    {
+      "ref": "C1",
+      "kind": "ccap",
+      "label": "100nF",
+      "pins": {
+        "+": [
+          14,
+          4
+        ],
+        "-": [
+          14,
+          6
+        ]
+      },
+      "subtitle": "100 nF · ADC filter",
+      "body": "A0 → GND. Gives the ADC a low-impedance source despite the 1 MΩ divider."
+    },
+    {
+      "ref": "J1",
+      "kind": "term",
+      "label": "J1 REED",
+      "pins": {
+        "+": [
+          10,
+          8
+        ],
+        "-": [
+          12,
+          8
+        ]
+      },
+      "lead_labels": {
+        "+": "S",
+        "-": "G"
+      },
+      "subtitle": "2-pin 5.08 mm · reed switch",
+      "body": "Reed switch on the meter. S = D1 (GPIO1), G = GND. Not polarised."
+    },
+    {
+      "ref": "J2",
+      "kind": "term",
+      "label": "J2 ALWAYS-ON",
+      "pins": {
+        "+": [
+          15,
+          8
+        ],
+        "-": [
+          17,
+          8
+        ]
+      },
+      "lead_labels": {
+        "+": "S",
+        "-": "G"
+      },
+      "subtitle": "2-pin 5.08 mm · always-on switch",
+      "body": "Toggle switch. Closed = stays awake on WiFi (for OTA). S = D2 (GPIO2), G = GND."
+    },
+    {
+      "ref": "J3",
+      "kind": "term",
+      "label": "J3 LiPo",
+      "pins": {
+        "+": [
+          20,
+          8
+        ],
+        "-": [
+          22,
+          8
+        ]
+      },
+      "lead_labels": {
+        "+": "+",
+        "-": "−"
+      },
+      "subtitle": "2-pin 5.08 mm · 3.7 V LiPo",
+      "body": "Single-cell LiPo. <b>Check polarity</b>: + to BAT+, − to GND. The XIAO charges it from USB."
+    }
+  ],
+  "nets": [
+    {
+      "name": "GND",
+      "pins": [
+        [
+          "U1",
+          "GND"
+        ],
+        [
+          "R2",
+          "2"
+        ],
+        [
+          "C1",
+          "-"
+        ],
+        [
+          "J1",
+          "-"
+        ],
+        [
+          "J2",
+          "-"
+        ],
+        [
+          "J3",
+          "-"
+        ]
+      ]
+    },
+    {
+      "name": "BAT+",
+      "pins": [
+        [
+          "P1",
+          "1"
+        ],
+        [
+          "R1",
+          "1"
+        ],
+        [
+          "J3",
+          "+"
+        ]
+      ]
+    },
+    {
+      "name": "A0",
+      "pins": [
+        [
+          "U1",
+          "D0"
+        ],
+        [
+          "R1",
+          "2"
+        ],
+        [
+          "R2",
+          "1"
+        ],
+        [
+          "C1",
+          "+"
+        ]
+      ]
+    },
+    {
+      "name": "REED",
+      "pins": [
+        [
+          "U1",
+          "D1"
+        ],
+        [
+          "J1",
+          "+"
+        ]
+      ]
+    },
+    {
+      "name": "AON",
+      "pins": [
+        [
+          "U1",
+          "D2"
+        ],
+        [
+          "J2",
+          "+"
+        ]
+      ]
+    },
+    {
+      "name": "NC_5V",
+      "pins": [
+        [
+          "U1",
+          "5V"
+        ]
+      ],
+      "external": true
+    },
+    {
+      "name": "NC_3V3",
+      "pins": [
+        [
+          "U1",
+          "3V3"
+        ]
+      ],
+      "external": true
+    },
+    {
+      "name": "NC_D10",
+      "pins": [
+        [
+          "U1",
+          "D10"
+        ]
+      ],
+      "external": true
+    },
+    {
+      "name": "NC_D9",
+      "pins": [
+        [
+          "U1",
+          "D9"
+        ]
+      ],
+      "external": true
+    },
+    {
+      "name": "NC_D8",
+      "pins": [
+        [
+          "U1",
+          "D8"
+        ]
+      ],
+      "external": true
+    },
+    {
+      "name": "NC_D7",
+      "pins": [
+        [
+          "U1",
+          "D7"
+        ]
+      ],
+      "external": true
+    },
+    {
+      "name": "NC_D3",
+      "pins": [
+        [
+          "U1",
+          "D3"
+        ]
+      ],
+      "external": true
+    },
+    {
+      "name": "NC_D4",
+      "pins": [
+        [
+          "U1",
+          "D4"
+        ]
+      ],
+      "external": true
+    },
+    {
+      "name": "NC_D5",
+      "pins": [
+        [
+          "U1",
+          "D5"
+        ]
+      ],
+      "external": true
+    },
+    {
+      "name": "NC_D6",
+      "pins": [
+        [
+          "U1",
+          "D6"
+        ]
+      ],
+      "external": true
+    }
+  ],
+  "route": [
+    "REED",
+    "AON",
+    "A0",
+    "BAT+",
+    "GND"
+  ]
+}

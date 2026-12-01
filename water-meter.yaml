@@ -1,0 +1,957 @@
+# Seeed Studio XIAO ESP32C6 — battery water meter (WiFi, batched reporting)
+#
+# Runs from a 3.7 V LiPo. The board deep-sleeps and only wakes to count a pulse or to
+# report to Home Assistant, so WiFi is on for a few seconds at a time.
+#
+# Reporting rules:
+#   - Each reed pulse wakes the board, which adds 1 to the count and goes back to sleep (no WiFi).
+#   - 1 min after the first unreported litre, it connects to WiFi and reports.
+#   - If nothing has been reported for 1 h, it reports anyway (heartbeat + battery level).
+#   - A failed report is retried every 10 min.
+#
+# Remote stay-awake: turn on the Home Assistant helper input_boolean.water_meter_stay_awake; at its
+# next report, the board stays awake on WiFi (LED pulsing) for up to 15 min, then turns the
+# helper off and sleeps. For the auto-off, enable "Allow the device to perform Home Assistant
+# actions" in the ESPHome integration options (the "HA Actions" entity shows if it is on).
+#
+# Wiring (internal pull-ups are used for the switches):
+#   Reed switch:       D1 (GPIO1) <-> GND
+#   Always-on switch:  D2 (GPIO2) <-> GND   closed = stay awake on WiFi (LED lit), for OTA updates
+#   Battery divider:   BAT+ -> 1 MΩ -> A0 (GPIO0) -> 1 MΩ -> GND, plus 100 nF from A0 to GND.
+#                      (Two 100 kΩ also work but draw ~18 µA, roughly doubling sleep current.)
+#   LiPo:              BAT+/BAT- pads on the back of the XIAO (it charges from USB).
+#
+# Pin map (silkscreen -> GPIO):
+#   D0/A0=GPIO0  D1=GPIO1  D2=GPIO2  D3=GPIO21  D4/SDA=GPIO22  D5/SCL=GPIO23
+#   D6/TX=GPIO16  D7/RX=GPIO17  D8/SCK=GPIO19  D9/MISO=GPIO20  D10/MOSI=GPIO18
+#   User LED = GPIO15 (active low)   BOOT button = GPIO9
+#   RF switch power = GPIO3 (low = on)   Antenna select = GPIO14 (low = onboard, high = U.FL)
+#   Only GPIO0-7 can wake the C6 from deep sleep, which is why the switches use D1/D2.
+
+substitutions:
+  name: water-meter
+  friendly_name: Water Meter
+  # Check your meter's face/datasheet: commonly 1, 10 or 0.5 L per pulse.
+  liters_per_pulse: "0.5"
+  # Water meter dial reading in litres. Change it (e.g. to "284512") and deploy to set
+  # Water Total to match the meter. Applied once per new value; redeploying the same
+  # value leaves the count alone. Before a FULL flash erase, update it to the current
+  # dial reading, because an erase makes the board apply it again.
+  meter_base: !secret meter_base   # in secrets.yaml, e.g. meter_base: "284512"
+  report_delay_s: "60"         # report 1 min after the first unreported litre
+  heartbeat_s: "3600"          # report at least every hour after the last report
+  retry_s: "600"               # first retry after a failed report; doubles each time
+  retry_max_s: "3600"          # longest wait between retries
+  connect_timeout: 30s         # give up on WiFi/Home Assistant after this
+  # Home Assistant toggle helper for remote stay-awake (create it in HA: Helpers -> Toggle).
+  stay_awake_helper: input_boolean.water_meter_stay_awake
+  stay_awake_s: "900"          # remote stay-awake timeout (15 min)
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  includes:
+    - <esp_rtc_time.h>   # esp_rtc_get_time_us(): the timers' never-jumping clock
+  # Shown in Home Assistant as a separate device linked to the Water Meter.
+  devices:
+    - id: network_device
+      name: "${friendly_name} Network"
+      relation: child   # a logical part of this board (required since ESPHome 2026.11)
+    - id: power_device
+      name: "${friendly_name} Power"
+      relation: child   # a logical part of this board (required since ESPHome 2026.11)
+    - id: activity_device
+      name: "${friendly_name} Activity"
+      relation: child   # a logical part of this board (required since ESPHome 2026.11)
+    - id: remote_device
+      name: "${friendly_name} Remote Access"
+      relation: child   # a logical part of this board (required since ESPHome 2026.11)
+    - id: settings_device
+      name: "${friendly_name} Settings"
+      relation: child   # a logical part of this board (required since ESPHome 2026.11)
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          // Seconds since power-on. Keeps running through deep sleep and never jumps (unlike the
+          // system clock, which is set from Home Assistant for "Sleeps At").
+          const uint32_t now = (uint32_t) (esp_rtc_get_time_us() / 1000000ULL);
+          // If liters_per_pulse changed since the count was stored, convert the stored pulse
+          // counts so the litres stay the same (0 = never recorded: older firmware used 1.0).
+          const uint32_t lpp_milli = (uint32_t) lroundf(${liters_per_pulse} * 1000.0f);
+          const uint32_t old_milli = id(applied_lpp_milli) == 0 ? 1000 : id(applied_lpp_milli);
+          if (old_milli != lpp_milli) {
+            id(total_pulses) = (uint32_t) llround((double) id(total_pulses) * old_milli / lpp_milli);
+            id(reported_pulses) = (uint32_t) llround((double) id(reported_pulses) * old_milli / lpp_milli);
+            ESP_LOGI("meter", "Litres per pulse changed %.3f -> %.3f; counts converted",
+                     old_milli / 1000.0f, lpp_milli / 1000.0f);
+          }
+          id(applied_lpp_milli) = lpp_milli;
+          // Apply a new meter_base (only when it differs from the one last applied).
+          const uint32_t base = ${meter_base}UL;
+          if (id(applied_meter_base) != base) {
+            id(total_pulses) = (uint32_t) lroundf(base / ${liters_per_pulse});
+            id(applied_meter_base) = base;
+            id(pending_since_s) = now;
+            id(force_report) = true;
+            ESP_LOGI("meter", "Meter base set to %u L", (unsigned) base);
+          }
+          // Work out why we woke up and count the pulse that woke us.
+          const bool from_sleep = esp_reset_reason() == ESP_RST_DEEPSLEEP;
+          std::string reason = "power on";
+          if (!from_sleep) {
+            // Cold boot: the clock restarted from 0, so old timestamps are meaningless.
+            id(last_report_s) = 0;
+            id(retry_at_s) = 0;
+            id(pending_since_s) = id(total_pulses) != id(reported_pulses) ? now : 0;
+            id(force_report) = true;
+            id(last_restart_reason) = (uint8_t) esp_reset_reason();
+            id(cold_boot) = true;
+            id(stay_awake_expired) = false;   // a restart/update always starts clean
+            id(boot_rtc_s) = now;              // restart moment on the never-jumping clock
+            id(boot_epoch) = 0;                // real time of it, worked out once HA time is known
+          } else if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
+            const uint64_t pins = esp_sleep_get_gpio_wakeup_status();
+            if ((pins & (1ULL << 1)) && id(armed_for_close)) {
+              id(total_pulses) += 1;
+              if (id(pending_since_s) == 0) id(pending_since_s) = now;
+              reason = "pulse";
+              id(wakes_pulse) += 1;
+            } else if (pins & (1ULL << 1)) {
+              reason = "reed opened";
+              id(wakes_reed_open) += 1;
+            } else if (pins & (1ULL << 2)) {
+              reason = "always-on switch";
+              id(wakes_switch) += 1;
+            } else {
+              reason = "gpio";
+              id(wakes_other) += 1;
+            }
+          } else {
+            reason = "timer";
+            id(wakes_timer) += 1;
+          }
+          id(wake_reason).publish_state(reason);
+          // Why the board last restarted (not a normal wake from deep sleep).
+          const char *rst;
+          switch ((esp_reset_reason_t) id(last_restart_reason)) {
+            case ESP_RST_POWERON:   rst = "power on"; break;
+            case ESP_RST_EXT:       rst = "reset button"; break;
+            case ESP_RST_SW:        rst = "software restart (update)"; break;
+            case ESP_RST_PANIC:     rst = "crash"; break;
+            case ESP_RST_INT_WDT:
+            case ESP_RST_TASK_WDT:
+            case ESP_RST_WDT:       rst = "watchdog"; break;
+            case ESP_RST_BROWNOUT:  rst = "brownout (low voltage)"; break;
+            case ESP_RST_USB:       rst = "USB"; break;
+            case ESP_RST_JTAG:      rst = "JTAG"; break;
+            case ESP_RST_PWR_GLITCH: rst = "power glitch"; break;
+            default:                rst = "other"; break;
+          }
+          id(restart_reason).publish_state(rst);
+          if (id(boot_epoch) != 0)
+            id(last_boot).publish_state(ESPTime::from_epoch_utc(id(boot_epoch)).strftime("%Y-%m-%dT%H:%M:%SZ"));
+          id(applied_base).publish_state(to_string(id(applied_meter_base)) + " L");
+          // Settings, shown as diagnostics in Home Assistant.
+          id(cfg_liters_per_pulse).publish_state("${liters_per_pulse} L");
+          id(cfg_report_delay).publish_state("${report_delay_s} s");
+          id(cfg_heartbeat).publish_state("${heartbeat_s} s");
+          id(cfg_retry).publish_state("${retry_s} s");
+          id(cfg_stay_awake).publish_state("${stay_awake_s} s");
+          ESP_LOGI("meter", "Wake: %s, total=%u reported=%u", reason.c_str(),
+                   (unsigned) id(total_pulses), (unsigned) id(reported_pulses));
+      - script.execute: decide
+
+esp32:
+  board: esp32-c6-devkitc-1
+  variant: esp32c6
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      # By default ESP-IDF switches a pin that wakes on HIGH to a pull-DOWN, so the
+      # "reed opened" wake could never fire. We set the pull-ups ourselves before sleep.
+      CONFIG_ESP_SLEEP_GPIO_ENABLE_INTERNAL_RESISTORS: n
+
+logger:
+
+# Real time from Home Assistant, only used to show "Sleeps At".
+time:
+  - platform: homeassistant
+    id: ha_time
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  enable_on_boot: false
+  fast_connect: true      # skip the scan: connects faster, so less battery per report
+  power_save_mode: none   # answer straight away while awake (faster installs/discovery)
+  reboot_timeout: 0s
+  # A static IP makes each report a second or two shorter. Fill in to use it:
+  # manual_ip:
+  #   static_ip: 192.168.1.50
+  #   gateway: 192.168.1.1
+  #   subnet: 255.255.255.0
+
+api:
+  encryption:
+    key: !secret api_key
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    encryption: {}   # no key here: OTA uses the api encryption key
+    # Never go to sleep while an update is being received.
+    on_begin:
+      - lambda: "id(ota_active) = true;"
+    on_error:
+      - lambda: "id(ota_active) = false;"
+
+# Tells Home Assistant this device sleeps, so it keeps the last values between reports.
+deep_sleep:
+  id: deep_sleep_ctrl
+  wakeup_pin:
+    number: GPIO1
+    inverted: true
+    mode:
+      input: true
+      pullup: true
+    allow_other_uses: true   # also the reed binary sensor
+  wakeup_pin_mode: INVERT_WAKEUP   # if the meter stops with the reed closed, wake when it opens
+
+safe_mode:
+  on_safe_mode:
+    - wifi.enable:
+    - light.turn_on:
+        id: status_led
+        brightness: 100%
+        effect: None
+
+globals:
+  # Kept in flash (written once per wake, at sleep; NVS spreads the wear).
+  - id: applied_lpp_milli   # liters_per_pulse x1000 that the stored counts use (0 = unknown)
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: applied_meter_base  # last meter_base applied to the count
+    type: uint32_t
+    restore_value: true
+    initial_value: "UINT32_MAX"  # default: no meter_base applied yet
+  - id: total_pulses
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: reported_pulses
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: last_report_s
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: pending_since_s     # when the first unreported litre arrived (0 = none)
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: retry_at_s          # retry time after a failed report (0 = none)
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: armed_for_close     # true if the last sleep was set to wake on the reed closing
+    type: bool
+    restore_value: true
+    initial_value: "true"
+  # Diagnostics: wakes since the last successful report, by cause.
+  - id: wakes_pulse
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: wakes_reed_open
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: wakes_timer
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: wakes_switch
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: wakes_other
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: failed_reports      # failed reports since the last successful one
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: last_awake_ms       # how long the previous report kept the board awake
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: last_restart_reason # esp_reset_reason() of the last real restart
+    type: uint8_t
+    restore_value: true
+    initial_value: "0"
+  - id: reported_this_wake
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: connect_start_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  # Remote stay-awake
+  - id: remote_mode
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: remote_deadline_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: stay_awake_expired  # timed out but the helper is still on (auto-off not allowed)
+    type: bool
+    restore_value: true
+    initial_value: "false"
+  - id: probe_answered
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: boot_rtc_s          # never-jumping clock reading at the last restart
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: boot_epoch          # real time (UTC) of the last restart, 0 = not known yet
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: sleeps_at_published
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: ota_active
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: cold_boot
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: force_report        # report straight after power-on
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+script:
+  # Decide whether to stay awake, report, or go back to sleep.
+  - id: decide
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: "return (gpio_get_level(GPIO_NUM_2) == 0);"
+          then:
+            - logger.log: "Always-on switch closed: staying awake on WiFi"
+            - light.turn_on:
+                id: status_led
+                brightness: 100%
+                effect: None
+            - script.execute: report
+          else:
+            - if:
+                condition:
+                  lambda: |-
+                    const uint32_t now = (uint32_t) (esp_rtc_get_time_us() / 1000000ULL);
+                    const bool pending = id(total_pulses) != id(reported_pulses);
+                    // Label the report with why it's being sent (shown as Last Wake Reason).
+                    const char *why = nullptr;
+                    if (id(force_report)) why = "power on";
+                    else if (id(retry_at_s) != 0) {
+                      // A failed report is waiting to be retried: only the retry time counts,
+                      // otherwise overdue usage/heartbeat would trigger a report on every wake.
+                      if (now >= id(retry_at_s)) why = "retry";
+                    }
+                    else if (pending && now - id(pending_since_s) >= ${report_delay_s}) why = "reporting usage";
+                    else if (now - id(last_report_s) >= ${heartbeat_s}) why = "heartbeat";
+                    if (why != nullptr) id(wake_reason).publish_state(why);
+                    return why != nullptr;
+                then:
+                  - script.execute: report
+                else:
+                  - script.execute: go_to_sleep
+
+  - id: report
+    mode: single
+    then:
+      # Read the battery BEFORE WiFi starts: WiFi transmit bursts make a small LiPo sag
+      # 0.2-0.3 V. The reading is sent to Home Assistant once it connects.
+      - component.update: battery_voltage
+      - component.update: chip_temperature
+      - logger.log: "Reporting to Home Assistant"
+      - lambda: "id(connect_start_ms) = millis();"
+      - wifi.enable:
+      - wait_until:
+          condition:
+            api.connected:
+          timeout: ${connect_timeout}
+      - if:
+          condition:
+            api.connected:
+          then:
+            - component.update: wifi_rssi
+            - delay: 200ms
+            - lambda: |-
+                const uint32_t sent = id(total_pulses);
+                id(water_total).publish_state(sent * ${liters_per_pulse});
+                id(reported_pulses) = sent;
+                id(last_report_s) = (uint32_t) (esp_rtc_get_time_us() / 1000000ULL);
+                id(pending_since_s) = 0;
+                id(retry_at_s) = 0;
+                id(force_report) = false;
+                // Diagnostics for this report.
+                id(connect_time).publish_state((millis() - id(connect_start_ms)) / 1000.0f);
+                if (id(last_awake_ms) > 0) id(awake_time).publish_state(id(last_awake_ms) / 1000.0f);
+                id(failed_count).publish_state(id(failed_reports));
+                const uint32_t wakes = id(wakes_pulse) + id(wakes_reed_open) + id(wakes_timer)
+                                     + id(wakes_switch) + id(wakes_other);
+                id(wake_count).publish_state(wakes);
+                char buf[96];
+                snprintf(buf, sizeof(buf), "pulse %u, reed opened %u, timer %u, switch %u, other %u",
+                         (unsigned) id(wakes_pulse), (unsigned) id(wakes_reed_open), (unsigned) id(wakes_timer),
+                         (unsigned) id(wakes_switch), (unsigned) id(wakes_other));
+                id(wake_breakdown).publish_state(buf);
+                id(wakes_pulse) = id(wakes_reed_open) = id(wakes_timer) = 0;
+                id(wakes_switch) = id(wakes_other) = 0;
+                id(failed_reports) = 0;
+                id(reported_this_wake) = true;
+            - delay: 2s          # let the states reach Home Assistant before WiFi goes off
+            # Home Assistant sends the stay-awake helper's state shortly after connecting;
+            # wait for it so the check before sleeping sees it (not "unknown").
+            - wait_until:
+                condition:
+                  lambda: "return id(ha_stay_awake).has_state();"
+                timeout: 5s
+            - lambda: |-
+                ESP_LOGI("meter", "Stay-awake helper: %s", !id(ha_stay_awake).has_state() ? "unknown"
+                         : (id(ha_stay_awake).state ? "on" : "off"));
+            - if:
+                condition:
+                  lambda: "return id(cold_boot);"
+                then:
+                  - script.execute: probe_ha_actions
+                  - script.wait: probe_ha_actions
+                  - lambda: "id(cold_boot) = false;"
+          else:
+            - logger.log: "Report failed (no Home Assistant connection), will retry"
+            - lambda: |-
+                // Back off: retry_s, x2, x4, ... up to retry_max_s, so a long
+                // Home Assistant/router outage can't drain the battery.
+                id(failed_reports) += 1;
+                uint32_t wait = ${retry_s};
+                for (uint32_t i = 1; i < id(failed_reports) && wait < ${retry_max_s}; i++) wait *= 2;
+                if (wait > ${retry_max_s}) wait = ${retry_max_s};
+                id(retry_at_s) = (uint32_t) (esp_rtc_get_time_us() / 1000000ULL) + wait;
+                id(force_report) = false;
+                ESP_LOGW("meter", "Report failed %u time(s); next try in %u s",
+                         (unsigned) id(failed_reports), (unsigned) wait);
+      - if:
+          condition:
+            lambda: "return !(gpio_get_level(GPIO_NUM_2) == 0);"
+          then:
+            - script.execute: go_to_sleep
+
+  - id: go_to_sleep
+    mode: single
+    then:
+      - if:
+          condition:
+            # Home Assistant asked us to stay awake (checked whenever we're connected).
+            lambda: |-
+              return api::global_api_server->is_connected() && id(ha_stay_awake).has_state()
+                  && id(ha_stay_awake).state && !id(stay_awake_expired) && !id(remote_mode);
+          then:
+            - script.execute: remote_awake
+          else:
+            - script.execute: enter_deep_sleep
+
+  - id: enter_deep_sleep
+    mode: single
+    then:
+      - wait_until:
+          condition:
+            lambda: "return !id(ota_active);"
+          timeout: 3min
+      - lambda: |-
+          // Remember how long this report kept us awake (sent with the next report).
+          if (id(reported_this_wake)) id(last_awake_ms) = millis();
+          // The reed wake level is handled by deep_sleep (INVERT_WAKEUP); remember which
+          // way it was armed so the next wake can tell a closing pulse from an opening.
+          id(armed_for_close) = gpio_get_level(GPIO_NUM_1) != 0;
+          // Keep the pull-ups on through deep sleep for both switches (they close to GND).
+          gpio_pullup_en(GPIO_NUM_1);
+          gpio_pulldown_dis(GPIO_NUM_1);
+          gpio_pullup_en(GPIO_NUM_2);
+          gpio_pulldown_dis(GPIO_NUM_2);
+          // Also wake when the always-on switch is closed.
+          esp_deep_sleep_enable_gpio_wakeup(1ULL << 2, ESP_GPIO_WAKEUP_GPIO_LOW);
+      - deep_sleep.enter:
+          id: deep_sleep_ctrl
+          sleep_duration: !lambda |-
+            const uint32_t now = (uint32_t) (esp_rtc_get_time_us() / 1000000ULL);
+            uint32_t due;
+            if (id(retry_at_s) != 0) {
+              due = id(retry_at_s);   // waiting to retry a failed report (with backoff)
+            } else {
+              due = id(last_report_s) + ${heartbeat_s};
+              if (id(total_pulses) != id(reported_pulses))
+                due = std::min(due, id(pending_since_s) + ${report_delay_s});
+            }
+            const uint32_t secs = due > now + 5 ? due - now : 5;
+            ESP_LOGI("meter", "Sleeping for %u s", (unsigned) secs);
+            return secs * 1000;
+
+  # Stay awake on WiFi until the helper is turned off, D2 takes over, or the timeout.
+  - id: remote_awake
+    mode: single
+    then:
+      - lambda: |-
+          id(remote_mode) = true;
+          id(remote_deadline_ms) = millis() + ${stay_awake_s}UL * 1000UL;
+          id(wake_reason).publish_state("remote stay-awake");
+          id(sleeps_at_published) = false;
+      - logger.log: "Remote stay-awake: staying on WiFi for ${stay_awake_s} s"
+      - light.turn_on:
+          id: status_led
+          brightness: 100%
+          effect: Pulse
+      - script.execute: probe_ha_actions
+      - wait_until:
+          condition:
+            lambda: |-
+              return !id(ota_active) && (!id(ha_stay_awake).state || gpio_get_level(GPIO_NUM_2) == 0
+                  || !api::global_api_server->is_connected());
+          timeout: ${stay_awake_s}s
+      - if:
+          condition:
+            lambda: "return id(ha_stay_awake).state && gpio_get_level(GPIO_NUM_2) != 0;"
+          then:
+            # Timed out: turn the helper off (needs HA actions allowed). If that is not
+            # allowed, ignore the helper until it is seen off, so it can't drain the battery.
+            - logger.log: "Remote stay-awake timed out"
+            - lambda: "id(probe_answered) = false;"
+            - homeassistant.action:
+                action: input_boolean.turn_off
+                data:
+                  entity_id: ${stay_awake_helper}
+                on_success:
+                  - lambda: "id(probe_answered) = true;"
+                on_error:
+                  - lambda: "id(probe_answered) = true;"
+            - delay: 3s
+            - lambda: |-
+                // Only ignore the helper if we couldn't turn it off ourselves.
+                if (!id(probe_answered)) {
+                  id(stay_awake_expired) = true;
+                  ESP_LOGW("meter", "Could not turn the stay-awake helper off; ignoring it until it is seen off");
+                }
+      - lambda: |-
+          id(remote_mode) = false;
+          // Remote mode is over (helper off, timeout or D2): show when it actually ended.
+          ESPTime t = id(ha_time).utcnow();
+          if (t.is_valid()) id(sleeps_at).publish_state(t.strftime("%Y-%m-%dT%H:%M:%SZ"));
+      - if:
+          condition:
+            lambda: "return gpio_get_level(GPIO_NUM_2) != 0;"
+          then:
+            - light.turn_off: status_led
+            - delay: 1s   # let the final states reach Home Assistant
+            - script.execute: go_to_sleep
+
+  # Check whether Home Assistant lets this device run actions: it only replies if allowed.
+  - id: probe_ha_actions
+    mode: single
+    then:
+      - lambda: "id(probe_answered) = false;"
+      - homeassistant.action:
+          action: homeassistant.update_entity
+          data:
+            entity_id: ${stay_awake_helper}
+          on_success:
+            - lambda: "id(probe_answered) = true;"
+          on_error:
+            - lambda: "id(probe_answered) = true;"
+      - delay: 3s
+      - lambda: |-
+          id(ha_actions).publish_state(id(probe_answered) ? "allowed"
+              : "not enabled: turn on 'Allow the device to perform Home Assistant actions'");
+
+interval:
+  # While awake on WiFi (always-on switch or remote stay-awake), re-read the battery and
+  # chip temperature every minute so the battery can be tracked as it drains. These
+  # readings are taken with WiFi on, so on a small LiPo they read ~0.1-0.3 V low.
+  - interval: 60s
+    then:
+      - lambda: |-
+          if (gpio_get_level(GPIO_NUM_2) == 0 || id(remote_mode)) {
+            id(battery_voltage).update();
+            id(chip_temperature).update();
+          }
+  # Countdown shown in Home Assistant while in remote stay-awake mode.
+  # "Sleeps At" time for Home Assistant, sent once per stay-awake session (as soon as
+  # the time from Home Assistant is known). Home Assistant shows it as "in N minutes".
+  - interval: 2s
+    then:
+      # Last Boot: once per restart, as soon as the time from Home Assistant is known.
+      - lambda: |-
+          if (id(boot_epoch) != 0) return;
+          ESPTime t = id(ha_time).utcnow();
+          if (!t.is_valid()) return;
+          const uint32_t up = (uint32_t) (esp_rtc_get_time_us() / 1000000ULL) - id(boot_rtc_s);
+          id(boot_epoch) = (uint32_t) t.timestamp - up;
+          id(last_boot).publish_state(ESPTime::from_epoch_utc(id(boot_epoch)).strftime("%Y-%m-%dT%H:%M:%SZ"));
+      - lambda: |-
+          if (!id(remote_mode) || id(sleeps_at_published)) return;
+          ESPTime t = id(ha_time).utcnow();
+          if (!t.is_valid()) return;
+          const int32_t left_s = std::max<int32_t>(0, (int32_t) (id(remote_deadline_ms) - millis()) / 1000);
+          ESPTime at = ESPTime::from_epoch_utc(t.timestamp + left_s);
+          id(sleeps_at).publish_state(at.strftime("%Y-%m-%dT%H:%M:%SZ"));
+          id(sleeps_at_published) = true;
+
+# --- Antenna / RF switch -------------------------------------------------------
+switch:
+  - platform: gpio
+    id: rf_switch_power
+    pin: GPIO3
+    restore_mode: ALWAYS_OFF   # low = RF switch enabled
+    internal: true
+  - platform: gpio
+    id: antenna_select
+    pin: GPIO14
+    restore_mode: ALWAYS_OFF   # low = onboard antenna
+    internal: true
+
+output:
+  - platform: ledc
+    id: user_led_output
+    pin:
+      number: GPIO15
+      inverted: true
+
+# Orange LED: solid = D2 switch or safe mode, pulsing = remote stay-awake.
+light:
+  - platform: monochromatic
+    id: status_led
+    output: user_led_output
+    internal: true
+    default_transition_length: 0s
+    effects:
+      - pulse:
+          name: Pulse
+          transition_length: 1s
+          update_interval: 1s
+
+binary_sensor:
+  # Counts pulses while the board is awake (reporting, or always-on mode).
+  # Pulses that arrive while asleep are counted in on_boot from the wake-up cause.
+  - platform: gpio
+    id: reed
+    internal: true
+    pin:
+      number: GPIO1
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+      allow_other_uses: true   # also the deep sleep wake-up pin
+    filters:
+      - delayed_on: 50ms   # debounce
+    on_press:
+      - lambda: |-
+          id(total_pulses) += 1;
+          if (id(pending_since_s) == 0) id(pending_since_s) = (uint32_t) (esp_rtc_get_time_us() / 1000000ULL);
+          if (((gpio_get_level(GPIO_NUM_2) == 0) || id(remote_mode)) && api::global_api_server->is_connected()) {
+            // Awake on WiFi: send it live and count it as reported.
+            id(water_total).publish_state(id(total_pulses) * ${liters_per_pulse});
+            id(reported_pulses) = id(total_pulses);
+            id(pending_since_s) = 0;
+          }
+
+  # Remote stay-awake request from Home Assistant.
+  - platform: homeassistant
+    id: ha_stay_awake
+    entity_id: ${stay_awake_helper}
+    internal: true
+    on_state:
+      - lambda: "if (!x) id(stay_awake_expired) = false;"   # seen off: allow it again
+
+  - platform: gpio
+    id: always_on_switch
+    name: "Always-on Mode"
+    device_id: remote_device
+    pin:
+      number: GPIO2
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on_off: 100ms   # debounce
+    on_press:
+      - script.execute: decide
+    on_release:
+      - logger.log: "Always-on switch opened: back to battery mode"
+      - light.turn_off: status_led
+      - if:
+          condition:
+            api.connected:
+          then:
+            - lambda: |-
+                id(water_total).publish_state(id(total_pulses) * ${liters_per_pulse});
+                id(reported_pulses) = id(total_pulses);
+                id(last_report_s) = (uint32_t) (esp_rtc_get_time_us() / 1000000ULL);
+                id(pending_since_s) = 0;
+                id(retry_at_s) = 0;
+            - delay: 2s   # let "Always-on Mode: off" and the total reach Home Assistant
+      - script.execute: decide
+
+button:
+  # Only works while the board is awake (always-on switch closed).
+  - platform: restart
+    name: "Restart"
+    entity_category: config
+
+sensor:
+  - platform: template
+    id: water_total
+    name: "Water Total"
+    unit_of_measurement: "L"
+    device_class: water
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: never
+
+  # Needs the 1 MΩ/1 MΩ divider on A0 (see wiring). Reads half the battery voltage.
+  - platform: adc
+    id: battery_voltage
+    name: "Battery Voltage"
+    device_id: power_device
+    pin: GPIO0
+    attenuation: 12db
+    samples: 8
+    update_interval: never
+    accuracy_decimals: 2
+    filters:
+      - multiply: 2.035   # 2.0 for the 1M/1M divider, calibrated: multimeter 4.06 V vs board 3.99 V
+    on_value:
+      - lambda: |-
+          // Typical single-cell LiPo discharge curve (volts -> %), interpolated.
+          // Most of the capacity sits between 3.7 and 3.9 V, so a straight line is misleading.
+          static const float curve[][2] = {
+            {3.27f, 0}, {3.61f, 5}, {3.69f, 10}, {3.71f, 15}, {3.73f, 20},
+            {3.75f, 25}, {3.77f, 30}, {3.79f, 35}, {3.80f, 40}, {3.82f, 45},
+            {3.84f, 50}, {3.85f, 55}, {3.87f, 60}, {3.91f, 65}, {3.95f, 70},
+            {3.98f, 75}, {4.02f, 80}, {4.08f, 85}, {4.11f, 90}, {4.15f, 95},
+            {4.20f, 100},
+          };
+          const int n = sizeof(curve) / sizeof(curve[0]);
+          float pct;
+          if (x <= curve[0][0]) {
+            pct = 0;
+          } else if (x >= curve[n - 1][0]) {
+            pct = 100;
+          } else {
+            int i = 1;
+            while (x > curve[i][0]) i++;
+            const float t = (x - curve[i - 1][0]) / (curve[i][0] - curve[i - 1][0]);
+            pct = curve[i - 1][1] + t * (curve[i][1] - curve[i - 1][1]);
+          }
+          id(battery_level).publish_state(pct);
+
+  - platform: template
+    id: battery_level
+    name: "Battery Level"
+    unit_of_measurement: "%"
+    device_class: battery
+    accuracy_decimals: 0
+    update_interval: never
+
+  # Check this in always-on mode at the final mounting spot: better than about -75 dBm is fine.
+  - platform: wifi_signal
+    id: wifi_rssi
+    name: "WiFi Signal"
+    device_id: network_device
+    entity_category: diagnostic
+    update_interval: 10s
+    on_value:
+      - lambda: |-
+          // -50 dBm or better = 100 %, -100 dBm = 0 %.
+          id(wifi_quality).publish_state(std::max(0.0f, std::min(100.0f, 2.0f * (x + 100.0f))));
+
+  - platform: template
+    id: wifi_quality
+    name: "WiFi Signal Quality"
+    device_id: network_device
+    entity_category: diagnostic
+    icon: mdi:wifi
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+
+  # --- Diagnostics (all updated with each report) ---------------------------------
+  - platform: internal_temperature
+    id: chip_temperature
+    name: "Chip Temperature"
+    device_id: power_device
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: wake_count
+    name: "Wakes Since Last Report"
+    device_id: activity_device
+    entity_category: diagnostic
+    icon: mdi:alarm
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: connect_time
+    name: "Connect Time"
+    device_id: network_device
+    entity_category: diagnostic
+    icon: mdi:timer-outline
+    unit_of_measurement: "s"
+    device_class: duration
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    id: awake_time
+    name: "Report Awake Time"     # previous report: wake to sleep
+    device_id: activity_device
+    entity_category: diagnostic
+    icon: mdi:timer-sand-complete
+    unit_of_measurement: "s"
+    device_class: duration
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    id: failed_count
+    name: "Failed Reports"         # since the last successful report
+    device_id: network_device
+    entity_category: diagnostic
+    icon: mdi:alert-circle-outline
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+
+text_sensor:
+  - platform: template
+    id: wake_reason
+    name: "Last Wake Reason"
+    device_id: activity_device
+    entity_category: diagnostic
+    update_interval: never
+
+  # Current settings (from substitutions), set once at boot.
+  - platform: template
+    id: cfg_liters_per_pulse
+    name: "Litres per Pulse"
+    device_id: settings_device
+    entity_category: diagnostic
+    icon: mdi:water-outline
+    update_interval: never
+  - platform: template
+    id: cfg_report_delay
+    name: "Report Delay"
+    device_id: settings_device
+    entity_category: diagnostic
+    icon: mdi:timer-sand
+    update_interval: never
+  - platform: template
+    id: cfg_heartbeat
+    name: "Heartbeat Interval"
+    device_id: settings_device
+    entity_category: diagnostic
+    icon: mdi:heart-pulse
+    update_interval: never
+  - platform: template
+    id: cfg_stay_awake
+    name: "Stay Awake Timeout"
+    device_id: settings_device
+    entity_category: diagnostic
+    icon: mdi:timer-cog-outline
+    update_interval: never
+  - platform: template
+    id: cfg_retry
+    name: "Retry Interval"
+    device_id: settings_device
+    entity_category: diagnostic
+    icon: mdi:refresh
+    update_interval: never
+
+  - platform: template
+    id: wake_breakdown
+    name: "Wake Breakdown"
+    device_id: activity_device
+    entity_category: diagnostic
+    icon: mdi:format-list-bulleted
+    update_interval: never
+  - platform: template
+    id: last_boot
+    name: "Last Boot"
+    device_id: activity_device
+    entity_category: diagnostic
+    icon: mdi:power-cycle
+    device_class: timestamp
+    update_interval: never
+  - platform: template
+    id: restart_reason
+    name: "Last Restart Reason"
+    device_id: activity_device
+    entity_category: diagnostic
+    icon: mdi:restart-alert
+    update_interval: never
+  - platform: template
+    id: applied_base
+    name: "Applied Meter Base"
+    device_id: settings_device
+    entity_category: diagnostic
+    icon: mdi:counter
+    update_interval: never
+  # When remote stay-awake mode will end (Home Assistant shows "in N minutes").
+  - platform: template
+    id: sleeps_at
+    name: "Sleeps At"
+    device_id: remote_device
+    icon: mdi:sleep
+    device_class: timestamp
+    update_interval: never
+  - platform: template
+    id: ha_actions
+    name: "HA Actions"
+    device_id: remote_device
+    entity_category: diagnostic
+    icon: mdi:shield-check-outline
+    update_interval: never
+  - platform: version
+    name: "Firmware Version"
+    device_id: settings_device
+    entity_category: diagnostic
+  - platform: wifi_info
+    ip_address:
+      name: "IP Address"
+      device_id: network_device
+      entity_category: diagnostic
+    ssid:
+      name: "Connected SSID"
+      device_id: network_device
+      entity_category: diagnostic
+    bssid:
+      name: "Connected Access Point"
+      device_id: network_device
+      entity_category: diagnostic

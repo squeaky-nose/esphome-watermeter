@@ -1,0 +1,12 @@
+# Secrets (WiFi, API key, meter reading) — never commit
+secrets.yaml
+# ESPHome build output
+.esphome/
+# Local / OS files
+.DS_Store
+.claude/settings.local.json
+*.bak
+*.zip
+# Old test builds and the unused Zigbee variant
+diag/
+water-meter-zigbee.yaml
